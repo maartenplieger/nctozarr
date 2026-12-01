@@ -1,0 +1,26 @@
+[project]
+name = "nctozar"
+version = "0.1.0"
+description = "Convert NetCDF files to Zarr stores on S3 (or local disk)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "netcdf4>=1.7",
+    "numcodecs>=0.15",
+    "s3fs>=2025.3",
+    "zarr>=3.0.8",
+]
+
+[project.scripts]
+nctozar = "nctozar.cli:main"
+edrtozar = "nctozar.edr:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "xarray>=2025.1"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

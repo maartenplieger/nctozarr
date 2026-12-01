@@ -1,0 +1,17 @@
+# Makes the HTTPS endpoint of the local S3 reachable for the adaguc-server containers,
+# as https://nctozar-s3:7443, by joining adaguc's docker network. Use it on top of
+# the main file, with the adaguc stack running:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.adaguc.yml up -d
+services:
+  s3-tls:
+    networks:
+      default: {}
+      adaguc:
+        aliases:
+          - nctozar-s3
+
+networks:
+  adaguc:
+    external: true
+    name: ${ADAGUC_NETWORK:-docker_adaguc-network}

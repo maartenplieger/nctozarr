@@ -1,0 +1,30 @@
+# Lets the adaguc-server stack read from the local S3 of this project. Use it on top
+# of adaguc-server's own compose file:
+#
+#   cd <adaguc-server>/Docker
+#   NCTOZAR_DIR=<this project> docker compose -f docker-compose.yml -f $NCTOZAR_DIR/adaguc/docker-compose.s3.yml up -d
+#
+# The image must contain a netcdf-c with S3 support (adaguc-server branch
+# zarr-support-version2). The local S3 must be reachable as nctozar-s3:7443, see
+# ../docker-compose.adaguc.yml.
+x-s3-access: &s3-access
+  image: ${ADAGUC_S3_IMAGE:-knmiadaguc/adaguc-server:zarr-s3}
+  volumes:
+    # netcdf-c verifies the certificate of the S3 endpoint; this bundle holds the
+    # usual CAs plus the self-signed certificate of the local S3.
+    - ${NCTOZAR_DIR:?set NCTOZAR_DIR to the nctozar project directory}/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
+
+x-s3-credentials: &s3-credentials
+  AWS_ACCESS_KEY_ID: nctozar
+  AWS_SECRET_ACCESS_KEY: nctozar-secret
+  AWS_REGION: us-east-1
+
+services:
+  adaguc-server:
+    <<: *s3-access
+    environment:
+      <<: *s3-credentials
+  adaguc-server-autosync:
+    <<: *s3-access
+    environment:
+      <<: *s3-credentials

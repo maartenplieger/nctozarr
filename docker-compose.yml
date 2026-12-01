@@ -1,0 +1,42 @@
+# Local S3 for development: Versity S3 Gateway serving ./s3data.
+# Every directory in ./s3data is a bucket and every file below it an object, so
+# what is uploaded can be inspected (and read by netcdf-c) straight from disk.
+#
+# Two endpoints serve the same data:
+#   s3      http://localhost:7070   for nctozar, the aws cli and Python
+#   s3-tls  https://localhost:7443  for netcdf-c (adaguc-server), which only does https
+x-gateway: &gateway
+  image: versity/versitygw:v1.11.0
+  # Run as the host user so files in ./s3data are not owned by root.
+  user: "${S3_UID:-1000}:${S3_GID:-1000}"
+  restart: unless-stopped
+
+x-gateway-environment: &gateway-environment
+  ROOT_ACCESS_KEY: nctozar
+  ROOT_SECRET_KEY: nctozar-secret
+  VGW_BACKEND: posix
+  VGW_BACKEND_ARG: /data
+
+services:
+  s3:
+    <<: *gateway
+    environment:
+      <<: *gateway-environment
+    ports:
+      - "127.0.0.1:7070:7070"
+    volumes:
+      - ./s3data:/data
+
+  # Needs the certificate from scripts/make-local-cert.sh
+  s3-tls:
+    <<: *gateway
+    environment:
+      <<: *gateway-environment
+      VGW_PORT: ":7443"
+      VGW_CERT: /certs/s3.crt
+      VGW_KEY: /certs/s3.key
+    ports:
+      - "127.0.0.1:7443:7443"
+    volumes:
+      - ./s3data:/data
+      - ./certs:/certs:ro
