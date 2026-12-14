@@ -141,7 +141,7 @@ on the local S3.
 - Decoded, all seven timesteps equal the source files to within 0.000002 dBZ.
 - adaguc-server, reading the store over S3, returns byte-identical GetMap images and
   the same GetFeatureInfo values as it does from the NetCDF files, for the times and
-  heights that were compared. See the README for the adaguc-server setup.
+  heights that were compared. See [adaguc-server.md](adaguc-server.md) for the set-up.
 
 Each timestep adds about 8 MB in 65 objects, which comes to roughly 2.4 GB and 18,700
 objects for a full day.

@@ -1,0 +1,39 @@
+# An open (anonymously readable) S3 bucket for testing adaguc-server: Versity S3 Gateway
+# serving /data/adaguc-data/adaguc-zarr read-only as the bucket "adaguc-zarr".
+#
+#   ./scripts/open-bucket.sh            start it, and make the bucket public on first start
+#   docker compose -f docker-compose.open-bucket.yml down
+#
+# The bucket has two folders:
+#   data/     the Zarr stores and the files that were not converted, as in /data/adaguc-data
+#   config/   adaguc-server dataset configurations that read data/ from the bucket
+#
+#   http://localhost:7080/adaguc-zarr/data/<path>.zarr      a store
+#   http://localhost:7080/adaguc-zarr/data/<prefix>/        a directory of stores, for ListObjectsV2
+#
+# Reads need no credentials. Requests signed with nctozar / nctozar-secret work as well.
+# Only reachable from this machine. The data is mounted read-only and the gateway runs
+# with --readonly; its own metadata (the bucket policy) lives in ./open-bucket-meta.
+name: nctozar-open-bucket
+services:
+  open-bucket:
+    image: versity/versitygw:v1.11.0
+    # Run as the owner of the data, so that every file can be read.
+    user: "${S3_UID:-1000}:${S3_GID:-1000}"
+    restart: unless-stopped
+    environment:
+      ROOT_ACCESS_KEY: nctozar
+      ROOT_SECRET_KEY: nctozar-secret
+      VGW_PORT: ":7080"
+      VGW_HEALTH: /health
+      VGW_READ_ONLY: "${OPEN_BUCKET_READ_ONLY:-true}"
+      VGW_BACKEND: posix
+      VGW_BACKEND_ARG: /buckets
+      VGW_META_SIDECAR: /meta
+      # Locks are for writing objects; without them the gateway needs no writable directory in /buckets.
+      VGW_OBJECT_LOCK_MODE: none
+    ports:
+      - "127.0.0.1:7080:7080"
+    volumes:
+      - ${OPEN_BUCKET_DATA:-/data/adaguc-data/adaguc-zarr}:/buckets/adaguc-zarr:ro
+      - ./open-bucket-meta:/meta

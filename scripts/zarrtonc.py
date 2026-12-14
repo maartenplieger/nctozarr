@@ -10,14 +10,18 @@ arrived. A file is written under a temporary name and renamed when complete.
 Values, attributes and packing (scale_factor, _FillValue) are copied as stored, without
 decoding. Chunks, shuffle and deflate level follow the store, so a NetCDF file written to
 Zarr by nctozar and back again has the layout of the original file. Stores in Zarr v2 and
-Zarr v3 are both read.
+Zarr v3 are both read. Groups of the store become groups of the file; a dimension that the
+file had in a parent group is then written in every group that uses it.
 """
 
 import argparse
 from pathlib import Path
 
+import netCDF4
 import numcodecs
+import numpy as np
 import xarray as xr
+import zarr
 from zarr.codecs import BloscCodec, GzipCodec
 
 # netcdf-c writes NetCDF scalars to Zarr with a dimension of this name and length 1.
@@ -55,7 +59,10 @@ def _encoding(var: xr.Variable) -> dict:
         raise ValueError(f"codecs without a NetCDF equivalent here: {others}")
 
     chunks = zenc.get("chunks")
-    if var.ndim > 0 and chunks and (levels or tuple(chunks) != var.shape):
+    if 0 in var.shape:
+        # A dimension without values is an unlimited one, which rules out contiguous storage.
+        pass
+    elif var.ndim > 0 and chunks and (levels or tuple(chunks) != var.shape):
         enc["chunksizes"] = tuple(chunks)
         if levels:
             enc.update(zlib=True, complevel=levels[0])
@@ -70,17 +77,59 @@ def _encoding(var: xr.Variable) -> dict:
     return enc
 
 
-def convert(store: Path, out: Path) -> None:
-    """Write one Zarr store to one NetCDF file."""
-    ds = xr.open_zarr(store, decode_cf=False, consolidated=None)
+def _write_group(store: Path, group: str, target: Path, mode: str) -> None:
+    """Write one group of a store to the same group of the NetCDF file `target`."""
+    ds = xr.open_zarr(store, group=group or None, decode_cf=False, consolidated=None)
     if SCALAR_DIM in ds.dims:
         ds = ds.isel({SCALAR_DIM: 0})
     encoding = {name: _encoding(var) for name, var in ds.variables.items()}
+    # xarray gives every char variable an extra dimension when it writes it, so that a char
+    # scalar, as many files have for their projection, would become an array. These are
+    # written with netCDF4 instead, uncompressed.
+    chars = {name: ds[name] for name in ds.variables if ds[name].dtype == "S1"}
+    ds = ds.drop_vars(list(chars))
+    for name in chars:
+        del encoding[name]
+    # Strings: fixed-length UTF-8 bytes in a Zarr v2 store, the string type in Zarr v3.
+    for name, var in list(ds.variables.items()):
+        if var.dtype.kind not in "ST":
+            continue
+        values = var.values
+        if var.dtype.kind == "S":
+            values = np.array([v.decode() for v in values.ravel().tolist()], dtype=object).reshape(values.shape)
+        ds[name] = xr.Variable(var.dims, values.astype(object), var.attrs)
+        # netCDF4 writes strings without compression.
+        encoding[name] = {"_FillValue": None}
     for var in ds.variables.values():
         var.encoding = {}
+    ds.to_netcdf(target, mode=mode, group=group or None, format="NETCDF4", engine="netcdf4", encoding=encoding)
+    if chars:
+        with netCDF4.Dataset(target, "a") as nc:
+            nc_group = nc[group] if group else nc
+            for name, var in chars.items():
+                for dim, size in zip(var.dims, var.shape):
+                    if dim not in nc_group.dimensions:
+                        nc_group.createDimension(dim, size)
+                attrs = dict(var.attrs)
+                out = nc_group.createVariable(name, "S1", var.dims, fill_value=attrs.pop("_FillValue", None))
+                out.set_auto_chartostring(False)
+                out.setncatts(attrs)
+                out[...] = var.values
+
+
+def convert(store: Path, out: Path) -> None:
+    """Write one Zarr store to one NetCDF file, group by group."""
+    root = zarr.open_group(str(store), mode="r")
+    groups = [""] + sorted(path for path, node in root.members(max_depth=None) if isinstance(node, zarr.Group))
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".tmp")
-    ds.to_netcdf(tmp, format="NETCDF4", engine="netcdf4", encoding=encoding)
+    tmp.unlink(missing_ok=True)
+    try:
+        for index, group in enumerate(groups):
+            _write_group(store, group, tmp, mode="w" if index == 0 else "a")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     tmp.rename(out)
 
 

@@ -9,7 +9,7 @@ import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
-from helpers import completed, make_incomplete
+from helpers import assert_same_values, completed, make_incomplete, texts
 
 from nctozar.cli import main
 from nctozar.convert import ConversionError, convert_file
@@ -77,6 +77,14 @@ def _write_source(path: Path) -> Path:
         projection = nc.createVariable("projection", "i8")
         projection.grid_mapping_name = "rotated_latitude_longitude"
         projection.grid_north_pole_latitude = 35.0
+
+        # Many files hold their projection in the attributes of a char scalar.
+        crs = nc.createVariable("crs", "S1")
+        crs.grid_mapping_name = "latitude_longitude"
+
+        level_name = nc.createVariable("level_name", str, ("level",))
+        level_name.long_name = "name of the level"
+        level_name[:] = np.array(["surface", "Zürich", ""], dtype=object)
     return path
 
 
@@ -97,8 +105,9 @@ def test_values_and_attributes_survive(source: Path, tmp_path: Path, zarr_format
     assert converted.attrs == original.attrs
     for name in original.variables:
         expected, actual = original[name], converted[name]
-        assert actual.dtype == expected.dtype, name
-        np.testing.assert_array_equal(actual.values.reshape(expected.shape), expected.values, err_msg=name)
+        if name != "level_name":
+            assert actual.dtype == expected.dtype, name
+        assert_same_values(actual.values, expected.values, name)
         assert actual.attrs.keys() == expected.attrs.keys(), name
         for key, value in expected.attrs.items():
             if name == "plain" and key == "missing":
@@ -131,6 +140,19 @@ def test_store_layout_is_netcdf_c_compatible(source: Path, tmp_path: Path):
     scalar = _strict_json(store / "forecast_reference_time" / ".zarray")
     assert scalar["shape"] == [1] and scalar["chunks"] == [1]
     assert _strict_json(store / "forecast_reference_time" / ".zattrs")["_ARRAY_DIMENSIONS"] == ["_scalar_"]
+
+    # So is a char scalar, which keeps its type and its attributes.
+    crs = _strict_json(store / "crs" / ".zarray")
+    assert crs["dtype"] == "|S1" and crs["shape"] == [1]
+    assert _strict_json(store / "crs" / ".zattrs") == {
+        "grid_mapping_name": "latitude_longitude",
+        "_ARRAY_DIMENSIONS": ["_scalar_"],
+    }
+
+    # A string variable is UTF-8 in bytes of a fixed length: that of its longest value.
+    level_name = _strict_json(store / "level_name" / ".zarray")
+    assert level_name["dtype"] == "|S7" and level_name["filters"] is None
+    assert (store / "level_name" / "0").read_bytes() == b"surface" + "Zürich".encode() + bytes(7)
 
     # Uncompressed source variables stay uncompressed, in a single chunk.
     plain = _strict_json(store / "plain" / ".zarray")
@@ -173,6 +195,11 @@ def test_zarr_v3_store_layout(source: Path, tmp_path: Path):
     # Scalars are stored as one element on the `_scalar_` dimension, as in Zarr v2.
     scalar = _strict_json(store / "forecast_reference_time" / "zarr.json")
     assert scalar["shape"] == [1] and scalar["dimension_names"] == ["_scalar_"]
+
+    # A string variable has the string type, with values of any length.
+    level_name = _strict_json(store / "level_name" / "zarr.json")
+    assert level_name["data_type"] == "string"
+    assert level_name["codecs"] == [{"name": "vlen-utf8", "configuration": {}}]
 
     plain = _strict_json(store / "plain" / "zarr.json")
     assert plain["codecs"] == [BYTES]
@@ -232,8 +259,7 @@ def test_compression_zstd(source: Path, tmp_path: Path, zarr_format: int):
     original = xr.open_dataset(source, decode_cf=False)
     converted = xr.open_zarr(store, decode_cf=False, consolidated=True, chunks=None)
     for name in original.variables:
-        expected = original[name].values
-        np.testing.assert_array_equal(converted[name].values.reshape(expected.shape), expected, err_msg=name)
+        assert_same_values(converted[name].values, original[name].values, name)
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -286,13 +312,18 @@ def test_store_in_the_other_format_is_only_replaced_on_request(source: Path, tmp
     assert not list(store.rglob("zarr.json" if existing == 2 else ".z*"))
 
 
-def test_unsupported_variable_type_is_an_error(tmp_path: Path):
-    path = tmp_path / "strings.nc"
+def _write_unsupported(path: Path) -> Path:
+    """A file with a variable of a compound type, which has no place in a Zarr store."""
     with netCDF4.Dataset(path, "w") as nc:
         nc.createDimension("n", 2)
-        names = nc.createVariable("names", str, ("n",))
-        names[0], names[1] = "a", "b"
-    with pytest.raises(ConversionError, match="names"):
+        pair = nc.createCompoundType(np.dtype([("u", "f4"), ("v", "f4")]), "pair")
+        nc.createVariable("wind", pair, ("n",))
+    return path
+
+
+def test_unsupported_variable_type_is_an_error(tmp_path: Path):
+    path = _write_unsupported(tmp_path / "compound.nc")
+    with pytest.raises(ConversionError, match="'wind' has unsupported type"):
         convert_file(path, str(tmp_path / "out"))
 
 
@@ -301,9 +332,7 @@ def test_cli_converts_directory_and_reports_failures(source: Path, tmp_path: Pat
     assert main([str(source.parent), str(out)]) == 0
     assert (out / "soundings_20250902T10.zarr" / ".zmetadata").is_file()
 
-    with netCDF4.Dataset(source.parent / "bad.nc", "w") as nc:
-        nc.createDimension("n", 1)
-        nc.createVariable("names", str, ("n",))[0] = "a"
+    _write_unsupported(source.parent / "bad.nc")
     # The bad file fails, the good one is skipped: the batch still finishes.
     assert main([str(source.parent), str(out)]) == 1
     assert main([str(tmp_path / "does-not-exist.nc"), str(out)]) == 2
@@ -371,7 +400,12 @@ def test_netcdf_c_reads_compressed_stores(source: Path, tmp_path: Path, compress
         want.set_auto_maskandscale(False)
         assert set(got.variables) == set(want.variables)
         for name, expected in want.variables.items():
-            np.testing.assert_array_equal(got[name][...].reshape(expected.shape), expected[...], err_msg=name)
+            if expected.dtype == "S1":
+                # netcdf-c presents a char array of a store as a string; what matters are its attributes.
+                assert got[name].grid_mapping_name == expected.grid_mapping_name
+                continue
+            assert_same_values(got[name][...], expected[...], name)
+        assert got["level_name"].dtype is str and texts(got["level_name"][...]) == ["surface", "Zürich", ""]
         filters = got["air-temperature-ml"].filters()
         assert filters["shuffle"]
         if compression == "zstd":

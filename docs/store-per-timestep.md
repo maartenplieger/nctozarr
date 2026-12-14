@@ -57,7 +57,7 @@ uv run nctozar /data/adaguc-data/arcusuwcw_soundings s3://arcusuwcw-soundings \
 
 The soundings now on the local S3 are run 2026-11-19 09:00, downloaded from the
 geoservices EDR service into the same layout with `edrtozar --store-pattern`, because
-no recent NetCDF files are at hand; see the README.
+no recent NetCDF files are at hand; see [Download a model run from EDR](../README.md#download-a-model-run-from-edr).
 
 Each `name.nc` becomes `name.zarr` with the values as they are in the file. Run the
 command again whenever files have arrived: files that are already converted are

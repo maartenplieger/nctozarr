@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from helpers import completed
+from helpers import completed, texts
 
 from nctozar.cli import main
 from nctozar.convert import ConversionError, append_file
@@ -26,7 +26,9 @@ def _values(run_hour: int, hour: int) -> np.ndarray:
     return (np.arange(2 * 3 * 4).reshape(1, 2, 3, 4) + 100 * hour + 1000 * run_hour).astype("i2")
 
 
-def write_step(directory: Path, run_hour: int, hour: int, *, x_origin: float = 0.0, reference_time: bool = True) -> Path:
+def write_step(
+    directory: Path, run_hour: int, hour: int, *, x_origin: float = 0.0, reference_time: bool = True, model: str = "harmonie"
+) -> Path:
     """A file like the soundings files: one timestep of one run."""
     path = directory / f"soundings_202611{19:02d}T{run_hour:02d}_202611{19:02d}T{hour:02d}.nc"
     with netCDF4.Dataset(path, "w") as nc:
@@ -43,6 +45,9 @@ def write_step(directory: Path, run_hour: int, hour: int, *, x_origin: float = 0
         time = nc.createVariable("time", "f8", ("time",))
         time.units = "seconds since 1970-01-01"
         time[:] = [_seconds(19, hour)]
+        # Text that is the same in every file of a run: a char scalar and a string.
+        nc.createVariable("crs", "S1").grid_mapping_name = "latitude_longitude"
+        nc.createVariable("model", str, ("x",))[:] = np.array([model, "", "ä", "x"], dtype=object)
         if reference_time:
             ref = nc.createVariable("forecast_reference_time", "i8")
             ref.standard_name = "forecast_reference_time"
@@ -149,7 +154,13 @@ def test_file_that_does_not_match_the_run_is_refused(tmp_path: Path, zarr_format
         append_file(write_step(tmp_path, 6, 8, x_origin=5.0), str(store), zarr_format=zarr_format)
     with pytest.raises(ConversionError, match="forecast_reference_time.*differs"):
         append_file(write_step(tmp_path, 9, 9), str(store), zarr_format=zarr_format)
+    # In Zarr v2 a string that is longer than those in the store has no room; in v3 it just differs.
+    with pytest.raises(ConversionError, match="'model'.*(at most 8|differs)"):
+        append_file(write_step(tmp_path, 6, 10, model="another model"), str(store), zarr_format=zarr_format)
+    with pytest.raises(ConversionError, match="'model'.*differs"):
+        append_file(write_step(tmp_path, 6, 11, model="arome"), str(store), zarr_format=zarr_format)
     _check_run(store, 6, [7])
+    assert texts(xr.open_zarr(store, decode_cf=False, chunks=None)["model"].values) == ["harmonie", "", "ä", "x"]
 
 
 def test_store_in_the_other_format_is_not_appended_to(tmp_path: Path):

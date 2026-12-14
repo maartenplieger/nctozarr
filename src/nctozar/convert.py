@@ -27,6 +27,12 @@ each of these. No netcdf-c reads it yet, so it follows what xarray reads and wri
   the value as a float64, as xarray stores it. xarray refuses a number there.
 * The consolidated metadata is in the root ``zarr.json`` instead of ``.zmetadata``.
 
+Groups of the file become groups of the store, with their attributes and variables.
+A variable of type string is stored as fixed-length UTF-8 bytes (``|Sn``) in Zarr v2,
+which is the form of strings that netcdf-c reads; it fails to open a store with the
+variable-length strings that xarray writes. In Zarr v3 it has the ``string`` type.
+A char variable keeps its type (``|S1``).
+
 A file becomes a store of its own (`convert_file`), or its timesteps are added to a
 store that collects several files (`append_file`): all files of one model run
 (docs/store-per-run.md) or all files of one period (docs/store-per-period.md).
@@ -66,6 +72,9 @@ zarr.config.set({"array.write_empty_chunks": True})
 SCALAR_DIM = "_scalar_"
 DIMENSIONS_ATTR = "_ARRAY_DIMENSIONS"
 ZARR_FORMATS = (2, 3)
+CHAR = np.dtype("S1")
+# The type of string variables, as their values are read and compared.
+STRING = np.dtypes.StringDType()
 COMPRESSION_MODES = ("source", "none", "zstd")
 # Level used with compression "zstd": the default of zstd itself. On the soundings it
 # gives about the size of the deflate level 1 of the source files; level 1 is larger.
@@ -115,7 +124,8 @@ def _compression(var: netCDF4.Variable, dtype: np.dtype, compression: str) -> tu
     compressed = any(source.get(k) for k in ("zlib", "szip", "zstd", "bzip2", "blosc"))
     if compression == "none" or not compressed:
         return None, 0, False
-    shuffle = bool(source.get("shuffle")) and dtype.itemsize > 1
+    # Shuffle reorders the bytes of numbers; it does nothing useful for text.
+    shuffle = bool(source.get("shuffle")) and dtype.kind in "iuf" and dtype.itemsize > 1
     if compression == "zstd":
         return "zstd", ZSTD_LEVEL, shuffle
     return "deflate", source.get("complevel") or 1, shuffle
@@ -147,6 +157,8 @@ class ArraySpec:
     shuffle: bool = False
     # Set when the source values have to be unpacked before they are stored.
     packing: Packing | None = None
+    # For a string variable: the size in bytes of its longest value, encoded as UTF-8.
+    string_bytes: int = 0
 
 
 # Attributes that CF defines in the packed units of a variable. They describe the
@@ -160,12 +172,17 @@ def spec_from_variable(var: netCDF4.Variable, compression: str = "source", unpac
     With `unpack`, a variable that has ``scale_factor`` or ``add_offset`` is described
     as the floating point array of its physical values instead.
     """
-    if var.dtype is str or np.dtype(var.dtype).kind not in "iufb":
+    string_bytes = 0
+    if var.dtype is str:
+        dtype = STRING
+    elif isinstance(var.datatype, netCDF4.VLType) or (np.dtype(var.dtype).kind not in "iufb" and var.dtype != CHAR):
         raise ConversionError(
-            f"variable '{var.name}' has unsupported type {var.dtype}; only numeric types are supported"
+            f"variable '{var.name}' has unsupported type {var.datatype}; "
+            "only numeric types, char and string are supported"
         )
-    # Zarr chunks are written little-endian regardless of how the source stores them.
-    dtype = np.dtype(var.dtype).newbyteorder("<") if np.dtype(var.dtype).itemsize > 1 else np.dtype(var.dtype)
+    else:
+        # Zarr chunks are written little-endian regardless of how the source stores them.
+        dtype = np.dtype(var.dtype).newbyteorder("<") if np.dtype(var.dtype).itemsize > 1 else np.dtype(var.dtype)
 
     source_chunks = var.chunking() if var.ndim else None
     chunks = tuple(var.shape) if source_chunks in (None, "contiguous") else tuple(source_chunks)
@@ -175,6 +192,10 @@ def spec_from_variable(var: netCDF4.Variable, compression: str = "source", unpac
     if "_FillValue" in attrs:
         fill_value = np.asarray(var.getncattr("_FillValue")).astype(dtype).reshape(-1)[0]
         del attrs["_FillValue"]
+    if dtype == STRING:
+        fill_value = None if fill_value is None else str(fill_value)
+        texts = [str(v) for v in np.asarray(var[...]).ravel()] + ([] if fill_value is None else [fill_value])
+        string_bytes = max((len(text.encode()) for text in texts), default=0)
 
     packing = None
     if unpack and ("scale_factor" in attrs or "add_offset" in attrs):
@@ -204,6 +225,7 @@ def spec_from_variable(var: netCDF4.Variable, compression: str = "source", unpac
         level=level,
         shuffle=shuffle,
         packing=packing,
+        string_bytes=string_bytes,
     )
 
 
@@ -222,7 +244,7 @@ def _codecs(spec: ArraySpec, zarr_format: int) -> dict[str, Any]:
     """The compression of `spec` as arguments for `create_array`."""
     if spec.compressor is None:
         return {"compressors": None, "filters": None}
-    zstd, itemsize = spec.compressor == "zstd", spec.dtype.itemsize
+    zstd, itemsize = spec.compressor == "zstd", stored_dtype(spec, zarr_format).itemsize
     if zarr_format == 2:
         # Filters that netcdf-c has plugins for.
         codec = numcodecs.Zstd(level=spec.level) if zstd else numcodecs.Zlib(level=spec.level)
@@ -240,6 +262,11 @@ def _fill_value_attribute(spec: ArraySpec, zarr_format: int) -> Any:
     """The ``_FillValue`` attribute for `spec`; None if it gets none."""
     if spec.fill_value is None:
         return None
+    if spec.dtype in (CHAR, STRING) and zarr_format == 3:
+        # xarray fails to open a Zarr v3 store that has this attribute on a char or string array.
+        return None
+    if spec.dtype == STRING:
+        return str(spec.fill_value)
     if spec.dtype.kind != "f":
         return _json_safe(spec.fill_value)
     if zarr_format == 2:
@@ -250,18 +277,46 @@ def _fill_value_attribute(spec: ArraySpec, zarr_format: int) -> Any:
     return base64.standard_b64encode(struct.pack("<d", float(spec.fill_value))).decode()
 
 
+def stored_dtype(spec: ArraySpec, zarr_format: int) -> np.dtype:
+    """The type of the array for `spec`.
+
+    A string variable is fixed-length UTF-8 bytes in Zarr v2, wide enough for its longest
+    value. At least two bytes wide, so that one byte always means char.
+    """
+    if spec.dtype == STRING and zarr_format == 2:
+        return np.dtype(f"S{max(2, spec.string_bytes)}")
+    return spec.dtype
+
+
+def to_stored(values: np.ndarray, array: zarr.Array) -> np.ndarray:
+    """`values` as `array` holds them: strings become UTF-8 bytes for an array of bytes."""
+    if array.dtype.kind != "S" or values.dtype.kind == "S":
+        return values
+    encoded = [str(text).encode() for text in values.ravel().tolist()]
+    longest = max((len(text) for text in encoded), default=0)
+    if longest > array.dtype.itemsize:
+        raise ConversionError(
+            f"'{array.basename}' has a string of {longest} bytes, the store holds at most {array.dtype.itemsize}"
+        )
+    return np.array(encoded, dtype=array.dtype).reshape(values.shape)
+
+
 def create_array(group: zarr.Group, spec: ArraySpec) -> zarr.Array:
     """Create the array for `spec` in the format of `group`, applying the netcdf-c compatibility rules."""
     zarr_format = group.metadata.zarr_format
+    dtype = stored_dtype(spec, zarr_format)
+    fill_value = spec.fill_value
+    if dtype.kind == "S" and isinstance(fill_value, str):
+        fill_value = fill_value.encode()
     scalar = len(spec.shape) == 0
     shape = (1,) if scalar else spec.shape
     chunks = (1,) if scalar else tuple(max(1, min(c, n)) for c, n in zip(spec.chunks, shape))
     dims = [SCALAR_DIM] if scalar else list(spec.dims)
 
     attrs = dict(spec.attrs)
-    fill_value = _fill_value_attribute(spec, zarr_format)
-    if fill_value is not None:
-        attrs["_FillValue"] = fill_value
+    fill_attribute = _fill_value_attribute(spec, zarr_format)
+    if fill_attribute is not None:
+        attrs["_FillValue"] = fill_attribute
     if zarr_format == 2:
         attrs[DIMENSIONS_ATTR] = dims
 
@@ -269,8 +324,8 @@ def create_array(group: zarr.Group, spec: ArraySpec) -> zarr.Array:
         spec.name,
         shape=shape,
         chunks=chunks,
-        dtype=spec.dtype,
-        fill_value=spec.fill_value,
+        dtype=dtype,
+        fill_value=fill_value,
         attributes=attrs,
         dimension_names=dims if zarr_format == 3 else None,
         **_codecs(spec, zarr_format),
@@ -323,7 +378,7 @@ def _copy_variable(var: netCDF4.Variable, group: zarr.Group, compression: str, u
     array = create_array(group, spec)
 
     if var.ndim == 0:
-        array[0] = read_values(var, ..., spec).reshape(())
+        array[0] = to_stored(read_values(var, ..., spec), array).reshape(())
     else:
         _write_rows(var, array, spec)
 
@@ -340,7 +395,7 @@ def _write_rows(var: netCDF4.Variable, array: zarr.Array, spec: ArraySpec, offse
     rows = max(chunk0, (SLAB_BYTES // row_bytes) // chunk0 * chunk0)
     for start in range(0, shape[0], rows):
         stop = min(start + rows, shape[0])
-        array[offset + start : offset + stop] = read_values(var, slice(start, stop), spec)
+        array[offset + start : offset + stop] = to_stored(read_values(var, slice(start, stop), spec), array)
 
 
 def prepare_destination(url: str, storage_options: dict[str, Any], overwrite: bool, zarr_format: int = 2) -> bool:
@@ -397,13 +452,19 @@ def convert_file(
 
 def _open_source(source: Path) -> netCDF4.Dataset:
     nc = netCDF4.Dataset(source, "r")
-    if nc.groups:
-        groups = list(nc.groups)
-        nc.close()
-        raise ConversionError(f"{source} contains groups {groups}; only flat files are supported")
+    # Both apply to the variables in the groups of the file as well.
     nc.set_auto_maskandscale(False)
     nc.set_auto_chartostring(False)
     return nc
+
+
+def _copy_group(source: netCDF4.Group, target: zarr.Group, compression: str, unpack: bool) -> None:
+    """Copy the variables of `source` and, with their attributes, the groups below it."""
+    for name, var in source.variables.items():
+        log.debug("  %s%s %s %s", target.path and target.path + "/", name, var.dtype, var.shape)
+        _copy_variable(var, target, compression, unpack)
+    for name, group in source.groups.items():
+        _copy_group(group, target.create_group(name, attributes=_attributes(group)), compression, unpack)
 
 
 def _write_store(
@@ -417,9 +478,7 @@ def _write_store(
         attributes=_attributes(nc),
         storage_options=storage_options or None,
     )
-    for name, var in nc.variables.items():
-        log.debug("  %s %s %s", name, var.dtype, var.shape)
-        _copy_variable(var, root, compression, unpack)
+    _copy_group(nc, root, compression, unpack)
     consolidate(root.store, zarr_format)
 
 
@@ -495,6 +554,10 @@ def append_file(
     fs, path = fsspec.core.url_to_fs(url, **storage_options)
 
     with _open_source(source) as nc:
+        if nc.groups:
+            raise ConversionError(
+                f"{source} contains groups {list(nc.groups)}; only files without groups can be collected in one store"
+            )
         steps = _steps(nc, append_dim, source)
         if not is_complete(fs, path, zarr_format, url):
             _write_store(nc, url, storage_options, compression, unpack, zarr_format)
@@ -532,7 +595,8 @@ def append_file(
             spec = spec_from_variable(var, compression, unpack)
             _check_same_encoding(spec, array, source, url)
             if append_dim not in var.dimensions:
-                if not np.array_equal(read_values(var, ..., spec).reshape(array.shape), array[...], equal_nan=True):
+                values = to_stored(read_values(var, ..., spec), array).reshape(array.shape)
+                if not np.array_equal(values, array[...], equal_nan=array.dtype.kind == "f"):
                     raise ConversionError(f"'{name}' in {source} differs from {url}; is it the same grid?")
             elif var.dimensions[0] != append_dim or tuple(var.shape[1:]) != array.shape[1:]:
                 raise ConversionError(f"'{name}' in {source} does not have the shape it has in {url}")
@@ -554,8 +618,16 @@ def append_file(
 def _check_same_encoding(spec: ArraySpec, array: zarr.Array, source: Path, url: str) -> None:
     """Refuse a variable whose values would mean something else under the store's metadata."""
     hint = "; the files are packed differently, use --unpack to store unpacked values"
-    if array.dtype != spec.dtype:
-        raise ConversionError(f"'{spec.name}' is {spec.dtype} in {source} but {array.dtype} in {url}")
+    dtype = stored_dtype(spec, array.metadata.zarr_format)
+    if spec.dtype == STRING and array.dtype.kind == "S" and array.dtype != CHAR:
+        # Strings in Zarr v2: the array is as wide as the longest string of the file that made it.
+        if spec.string_bytes > array.dtype.itemsize:
+            raise ConversionError(
+                f"'{spec.name}' in {source} has a string of {spec.string_bytes} bytes, "
+                f"{url} holds at most {array.dtype.itemsize}"
+            )
+    elif array.dtype != dtype:
+        raise ConversionError(f"'{spec.name}' is {dtype} in {source} but {array.dtype} in {url}")
     stored = {k: v for k, v in array.attrs.asdict().items() if k not in (DIMENSIONS_ATTR, "_FillValue")}
     differing = sorted(k for k in stored.keys() | spec.attrs.keys() if stored.get(k) != spec.attrs.get(k))
     if differing:
@@ -563,7 +635,9 @@ def _check_same_encoding(spec: ArraySpec, array: zarr.Array, source: Path, url: 
         raise ConversionError(
             f"attributes {differing} of '{spec.name}' in {source} differ from {url}" + (hint if packed else "")
         )
-    if not _same_fill_value(_stored_fill_value(array), spec.fill_value):
+    # A char or string array in Zarr v3 has no attribute that tells whether its variable has a fill value.
+    text_v3 = spec.dtype in (CHAR, STRING) and array.metadata.zarr_format == 3
+    if not text_v3 and not _same_fill_value(_stored_fill_value(array), spec.fill_value):
         raise ConversionError(f"_FillValue of '{spec.name}' in {source} differs from {url}")
 
 
@@ -579,6 +653,8 @@ def _stored_fill_value(array: zarr.Array) -> Any:
 def _same_fill_value(stored: Any, wanted: Any) -> bool:
     if stored is None or wanted is None:
         return stored is None and wanted is None
+    if isinstance(wanted, str):
+        return wanted == (stored.decode() if isinstance(stored, bytes) else str(stored))
     stored, wanted = np.asarray(stored), np.asarray(wanted)
     both_nan = stored.dtype.kind == "f" and wanted.dtype.kind == "f" and np.isnan(stored) and np.isnan(wanted)
     return bool(both_nan or stored == wanted)

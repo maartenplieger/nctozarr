@@ -136,5 +136,5 @@ incomplete for a while before it is gone.
   created, extended or removed.
 - Reading a store that has grown was only checked with `ncdump` from the netcdf-c
   4.9.0 that adaguc-server builds, on a store with two timesteps. adaguc-server itself
-  has not been tried on these stores, and neither has reading over S3. See the README
+  has not been tried on these stores, and neither has reading over S3. See [Store layout](../README.md#store-layout)
   for what netcdf-c needs.

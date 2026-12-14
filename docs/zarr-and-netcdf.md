@@ -42,6 +42,7 @@ soundings_20250902T10.zarr/              Zarr v3: a directory
 | Chunks | chunk sizes per variable, stored inside the file | `chunks`, one object per chunk | `chunk_grid`, one object per chunk |
 | Compression | filters per variable: deflate, shuffle, and others such as zstd through plugins | `compressor` and `filters`: zlib, zstd, blosc, shuffle | `codecs`: gzip, zstd, blosc |
 | Missing values | `_FillValue` attribute | `fill_value` of the array | `fill_value` of the array |
+| Text | `char` and `string` | bytes: `\|S1` and `\|Sn` | `string` |
 | Packing and CF | attributes: `scale_factor`, `add_offset`, `units`, `grid_mapping` | the same attributes | the same attributes |
 | All metadata in one read | the header of the file | `.zmetadata` | `consolidated_metadata` in the root `zarr.json` |
 | Groups | groups | groups | groups |
@@ -76,6 +77,9 @@ What this means in practice:
   format in v3 (`dimension_names`).
 - **Scalars.** A NetCDF scalar is a Zarr array with an empty shape. netcdf-c fails on
   those in a store, so `nctozar` writes one element on a dimension named `_scalar_`.
+- **Strings.** A NetCDF string has any length. xarray writes such strings to Zarr v2
+  with a filter (`vlen-utf8`) that netcdf-c cannot read, so `nctozar` writes them as
+  UTF-8 bytes of a fixed length. Zarr v3 has a `string` type.
 - **Zarr v2 and v3** differ in how the store is laid out, not in what it holds: one
   `zarr.json` per group and array in place of `.zgroup`, `.zarray` and `.zattrs`,
   chunks below `c/`, compression as one list of `codecs`, and dimension names in the

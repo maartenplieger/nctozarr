@@ -43,6 +43,11 @@ def _write_source(path: Path) -> Path:
         reference_time = nc.createVariable("forecast_reference_time", "i8")
         reference_time.units = "seconds since 1970-01-01"
         reference_time[...] = 1756807200
+        crs = nc.createVariable("crs", "S1")
+        crs.grid_mapping_name = "latitude_longitude"
+        name = nc.createVariable("name", str, ("y",))
+        name.long_name = "name of the row"
+        name[:] = np.array(["a", "Zürich", "", "last"], dtype=object)
     return path
 
 
