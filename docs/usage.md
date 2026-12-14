@@ -5,7 +5,7 @@
 ## From Python or a notebook
 
 A step-by-step walkthrough, with generated example data, is in
-[notebooks/tutorial.ipynb](../notebooks/tutorial.ipynb).
+[notebooks/netcdftozarr-tutorial.ipynb](../notebooks/netcdftozarr-tutorial.ipynb).
 
 ```python
 %pip install git+https://github.com/maartenplieger/nctozarr.git   # in a notebook cell

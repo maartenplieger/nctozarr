@@ -45,7 +45,7 @@ ds = xr.open_zarr("out/forecast.zarr")
 
 | Page | About |
 | --- | --- |
-| [Notebook tutorial](notebooks/tutorial.ipynb) | Step by step in Jupyter: convert, look inside a store, read it, organise stores. Runs on generated data |
+| [Notebook tutorial](notebooks/netcdftozarr-tutorial.ipynb) | Step by step in Jupyter: convert, look inside a store, read it, organise stores. Runs on generated data |
 | [Usage](docs/usage.md) | Use from Python or a notebook, what is converted, all options, organising stores, reading them, S3, back to NetCDF |
 | [Store format](docs/store-format.md) | How the stores are written: compression, Zarr v3, and the choices that keep netcdf-c working |
 | [NetCDF, Zarr v2 and Zarr v3](docs/zarr-and-netcdf.md) | What the three formats have in common and where they differ |
