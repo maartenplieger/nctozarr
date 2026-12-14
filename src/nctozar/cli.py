@@ -7,19 +7,9 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any
 
-import fsspec
-
-from nctozar.convert import (
-    COMPRESSION_MODES,
-    ZARR_FORMATS,
-    GROUP_BY_PERIOD,
-    GROUP_BY_RUN,
-    append_file,
-    convert_file,
-    read_placement,
-)
+from nctozar.api import convert
+from nctozar.convert import COMPRESSION_MODES, ZARR_FORMATS
 
 log = logging.getLogger("nctozar")
 
@@ -101,21 +91,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _collect(inputs: list[Path], pattern: str) -> list[Path]:
-    files: list[Path] = []
-    for item in inputs:
-        if item.is_dir():
-            found = sorted(p for p in item.glob(pattern) if p.is_file())
-            if not found:
-                log.warning("no files matching %s in %s", pattern, item)
-            files.extend(found)
-        elif item.is_file():
-            files.append(item)
-        else:
-            raise FileNotFoundError(item)
-    return files
-
-
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     logging.basicConfig(
@@ -125,104 +100,27 @@ def main(argv: list[str] | None = None) -> int:
     for noisy in ("botocore", "aiobotocore", "s3fs", "fsspec", "asyncio", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    is_s3 = args.dest.startswith("s3://")
-    storage_options: dict[str, Any] = {}
-    if is_s3 and args.endpoint_url:
-        storage_options["endpoint_url"] = args.endpoint_url
-
     try:
-        files = _collect(args.inputs, args.pattern)
-    except FileNotFoundError as exc:
-        log.error("input not found: %s", exc)
+        summary = convert(
+            args.inputs,
+            args.dest,
+            pattern=args.pattern,
+            compression=args.compression,
+            zarr_format=args.zarr_format,
+            run_store=args.run_store,
+            period_store=args.period_store,
+            run_prefix=args.run_prefix,
+            period_prefix=args.period_prefix,
+            append_dim=args.append_dim,
+            unpack=args.unpack,
+            overwrite=args.overwrite,
+            endpoint_url=args.endpoint_url,
+            create_bucket=args.create_bucket,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        log.error("%s", exc)
         return 2
-    if not files:
-        log.error("nothing to convert")
-        return 2
-
-    if args.create_bucket:
-        if not is_s3:
-            log.error("--create-bucket only applies to s3:// destinations")
-            return 2
-        fs, path = fsspec.core.url_to_fs(args.dest, **storage_options)
-        bucket = path.split("/", 1)[0]
-        if not fs.exists(bucket):
-            fs.mkdir(bucket)
-            log.info("created bucket %s", bucket)
-
-    converted = skipped = 0
-    failed: list[Path] = []
-    # When grouping stores below a prefix: the destination prefix of each file.
-    prefix_pattern = args.run_prefix or args.period_prefix
-    prefixed_dests: dict[Path, str] = {}
-    if prefix_pattern:
-        group_by = GROUP_BY_RUN if args.run_prefix else GROUP_BY_PERIOD
-        for source in list(files):
-            try:
-                placement = read_placement(source, group_by, args.append_dim)
-            except Exception:
-                log.exception("failed to read %s", source)
-                failed.append(source)
-                files.remove(source)
-                continue
-            prefix = placement.store_time.strftime(prefix_pattern).strip("/")
-            prefixed_dests[source] = f"{args.dest.rstrip('/')}/{prefix}" if prefix else args.dest
-
-    # When grouping files into stores: the store each file goes to, with files ordered in time.
-    pattern = args.run_store or args.period_store
-    group_by = GROUP_BY_RUN if args.run_store else GROUP_BY_PERIOD
-    grouped_stores: dict[Path, str] = {}
-    if pattern:
-        placements = {}
-        for source in files:
-            try:
-                placements[source] = read_placement(source, group_by, args.append_dim)
-            except Exception:
-                log.exception("failed to read %s", source)
-                failed.append(source)
-        files = sorted(placements, key=lambda f: (placements[f].store_time, placements[f].first_step))
-        for source in files:
-            name = placements[source].store_time.strftime(pattern)
-            grouped_stores[source] = f"{args.dest.rstrip('/')}/{name}"
-        if args.overwrite:
-            for url in sorted(set(grouped_stores.values())):
-                fs, path = fsspec.core.url_to_fs(url, **storage_options)
-                if fs.exists(path):
-                    fs.rm(path, recursive=True)
-
-    for source in files:
-        try:
-            if pattern:
-                result = append_file(
-                    source,
-                    grouped_stores[source],
-                    append_dim=args.append_dim,
-                    storage_options=storage_options,
-                    compression=args.compression,
-                    unpack=args.unpack,
-                    zarr_format=args.zarr_format,
-                )
-            else:
-                result = convert_file(
-                    source,
-                    prefixed_dests.get(source, args.dest),
-                    storage_options=storage_options,
-                    compression=args.compression,
-                    overwrite=args.overwrite,
-                    unpack=args.unpack,
-                    zarr_format=args.zarr_format,
-                )
-        except Exception:
-            # One bad file must not stop the rest of the batch; report it at the end.
-            log.exception("failed to convert %s", source)
-            failed.append(source)
-            continue
-        if result.skipped:
-            skipped += 1
-        else:
-            converted += 1
-
-    log.info("done: %d converted, %d skipped, %d failed", converted, skipped, len(failed))
-    return 1 if failed else 0
+    return 0 if summary.ok else 1
 
 
 if __name__ == "__main__":

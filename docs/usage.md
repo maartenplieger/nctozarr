@@ -2,6 +2,30 @@
 
 [README](../README.md) · [Store format](store-format.md) · [EDR download](edrtozar.md)
 
+## From Python or a notebook
+
+A step-by-step walkthrough, with generated example data, is in
+[notebooks/tutorial.ipynb](../notebooks/tutorial.ipynb).
+
+```python
+%pip install git+https://github.com/maartenplieger/nctozarr.git   # in a notebook cell
+
+import nctozar
+
+summary = nctozar.convert("data/", "out/", zarr_format=3)
+print(summary)            # 12 converted, 0 skipped, 0 failed
+summary.failed            # the files that could not be converted
+```
+
+`convert(inputs, dest, ...)` takes a file, a directory or a list of them, and the
+options below as keyword arguments with underscores: `pattern`, `compression`,
+`zarr_format`, `run_store`, `period_store`, `run_prefix`, `period_prefix`,
+`append_dim`, `unpack`, `overwrite`, `endpoint_url`, `create_bucket`. It returns a
+`Summary` (`converted`, `skipped`, `failed`, `ok`) and logs through the `nctozar`
+logger; one bad file is listed in `failed` and does not stop the rest. Bad options
+raise `ValueError`, a missing input `FileNotFoundError`. For S3, set the `AWS_*`
+variables in the notebook's environment before calling it.
+
 ## What is converted
 
 - **Variables** of numeric types, `char` and `string`. Compound and variable-length

@@ -5,3 +5,4 @@ __pycache__/
 dist/
 certs/
 open-bucket-meta/
+tutorial-data/

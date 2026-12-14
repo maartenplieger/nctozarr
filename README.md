@@ -32,8 +32,12 @@ uv run nctozar data/ s3://my-bucket/zarr --create-bucket
 
 Run it again when new files have arrived: stores that already exist are skipped.
 
+From Python or a notebook:
+
 ```python
-import xarray as xr
+import nctozar, xarray as xr
+
+nctozar.convert("data/forecast.nc", "out/")
 ds = xr.open_zarr("out/forecast.zarr")
 ```
 
@@ -41,7 +45,8 @@ ds = xr.open_zarr("out/forecast.zarr")
 
 | Page | About |
 | --- | --- |
-| [Usage](docs/usage.md) | What is converted, all options, organising stores, reading them, S3, back to NetCDF |
+| [Notebook tutorial](notebooks/tutorial.ipynb) | Step by step in Jupyter: convert, look inside a store, read it, organise stores. Runs on generated data |
+| [Usage](docs/usage.md) | Use from Python or a notebook, what is converted, all options, organising stores, reading them, S3, back to NetCDF |
 | [Store format](docs/store-format.md) | How the stores are written: compression, Zarr v3, and the choices that keep netcdf-c working |
 | [NetCDF, Zarr v2 and Zarr v3](docs/zarr-and-netcdf.md) | What the three formats have in common and where they differ |
 | [Download from EDR](docs/edrtozar.md) | `edrtozar`: one model run from an OGC EDR service to Zarr |
